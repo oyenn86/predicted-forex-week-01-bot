@@ -22,6 +22,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -66,6 +67,17 @@ def http_json(url, api_key=None, body=None, tries=1):
                 if r.headers.get("Content-Encoding") == "gzip":
                     raw = gzip.decompress(raw)
                 return json.loads(raw.decode())
+        except urllib.error.HTTPError as exc:
+            # Keep the venue's reason: a bare "HTTP 400" hides which
+            # field it refused (e.g. a missing time_in_force).
+            raw = exc.read()
+            if exc.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            last = RuntimeError(
+                f"HTTP {exc.code}: {raw.decode(errors='replace')[:500]}")
+            last.status = exc.code
+            if i + 1 < tries:
+                time.sleep(min(2 * (i + 1), 10))
         except Exception as exc:  # GETs retry; POST caller decides
             last = exc
             if i + 1 < tries:
@@ -223,9 +235,16 @@ def main():
             state["last_order_at"] = now.isoformat()
             save_state(state)
         except Exception as exc:
-            print("pending still unconfirmed:", exc)
-            save_state(state)
-            return
+            if 400 <= getattr(exc, "status", 0) < 500:
+                # Definitively refused, never accepted: identical
+                # retry would fail forever and block every tick.
+                print("pending refused for good, dropping it:", exc)
+                state["pending"] = None
+                save_state(state)
+            else:
+                print("pending still unconfirmed:", exc)
+                save_state(state)
+                return
 
     instruments = api.get("/v1/instruments?asset_class=fx&limit=100")
     items = instruments.get("items", instruments if isinstance(
@@ -296,6 +315,7 @@ def main():
         body = {"client_order_id": f"mf1.{commit8}.{state['seq']}",
                 "symbol": listed[pair]["symbol"], "asset_class": "fx",
                 "side": "buy" if delta > 0 else "sell", "type": "market",
+                "time_in_force": "gtc",
                 "qty": f"{qty:.8f}".rstrip("0").rstrip(".")}
         if dry_run:
             print("dry-run order", body)
@@ -312,7 +332,15 @@ def main():
                   body["symbol"], body["qty"],
                   "status", order.get("status"),
                   "filled", order.get("filled_qty"))
-        except Exception as exc:  # keep pending; retry identically
+        except Exception as exc:
+            if 400 <= getattr(exc, "status", 0) < 500:
+                # Refused outright (not a fill, not accepted): drop
+                # it and let the other pairs have their turn.
+                print("order refused:", body["client_order_id"], exc)
+                state["pending"] = None
+                save_state(state)
+                continue
+            # Transport doubt: keep pending; retry identically.
             print("order kept pending:", body["client_order_id"], exc)
             break
     save_state(state)
